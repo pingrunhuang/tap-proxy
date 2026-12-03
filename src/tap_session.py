@@ -141,17 +141,23 @@ def _trade_event_id(
     return f"trade:{gateway_name.lower()}:{hashlib.sha256(encoded).hexdigest()}"
 
 
-def _position_contract_field(data: dict[str, Any]) -> str:
-    """Contract column for a position row.
+def _position_symbol_row(data: dict[str, Any]) -> dict[str, Any]:
+    """Row used to resolve a position symbol. Does not mutate ``data``.
 
-    Monthly contracts (COMEX, SGX) arrive in ContractNo. LME 3M position
-    summaries leave ContractNo blank and carry the contract in ContractNo1,
-    the same field market data already uses. Both empty stays unresolved.
+    Positions read ContractNo. COMEX and SGX months are already there. An LME
+    future (CommodityType F) whose ContractNo is missing or blank is the
+    rolling 3-month prompt, so the symbol is LME:F:<commodity>:3M. A ContractNo
+    that is already set is kept. ContractNo1 is not a position field: market
+    data still reads it, and a blank contract on any other row stays unresolved.
     """
     contract_no = data.get("ContractNo")
     if contract_no is not None and str(contract_no).strip():
-        return "ContractNo"
-    return "ContractNo1"
+        return data
+    exchange = str(data.get("ExchangeNo", "")).upper()
+    commodity_type = str(data.get("CommodityType", "")).upper()
+    if exchange == "LME" and commodity_type == "F":
+        return {**data, "ContractNo": "3M"}
+    return data
 
 
 class TapUnavailableError(RuntimeError):
@@ -978,7 +984,7 @@ class NativeTapSession:
             self._update_position(data)
 
     def _update_position(self, data: dict[str, Any]) -> None:
-        symbol = self._canonical_from_data(data, _position_contract_field(data))
+        symbol = self._canonical_from_data(_position_symbol_row(data), "ContractNo")
         direction = self._direction(data.get("MatchSide"))
         if not symbol or not direction:
             if not symbol:

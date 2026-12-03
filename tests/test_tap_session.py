@@ -240,53 +240,82 @@ def position_summary(
     return row
 
 
-def test_lme_position_summary_uses_contract_no1_when_contract_no_blank(
-    native_session,
-):
+def test_lme_future_blank_contract_no_fills_3m(native_session):
     session, published = native_session
     assert session.connect(0.5)
     published.clear()
 
-    rows = [
-        position_summary(
-            "LME",
-            "CA",
-            qty=2,
-            ContractNo="",
-            ContractNo1="3M",
-        ),
-        position_summary(
-            "LME",
-            "CA",
-            side=SIDE_SELL,
-            qty=1,
-            ContractNo="",
-            ContractNo1="3M",
-        ),
-        position_summary(
-            "LME",
-            "NI",
-            qty=4,
-            ContractNo1="3M",
-        ),
-    ]
-    for index, row in enumerate(rows):
-        session.on_position_response(
-            3,
-            0,
-            "Y" if index == len(rows) - 1 else "N",
-            row,
-        )
+    # qryPositionSummary rows as seen in production. ContractNo is blank and
+    # ContractNo1 is absent; the Huatai client shows these as rolling 3M.
+    copper = {
+        "AccountNo": "P001191A",
+        "CallOrPutFlag": "N",
+        "CommodityNo": "CA",
+        "CommodityType": "F",
+        "ContractNo": "",
+        "ExchangeNo": "LME",
+        "HisPositionQty": 2,
+        "MatchSide": "S",
+        "PositionPrice": 12432.25,
+        "PositionQty": 4,
+        "StrikePrice": "",
+    }
+    nickel = {
+        "AccountNo": "P001191A",
+        "CallOrPutFlag": "N",
+        "CommodityNo": "NI",
+        "CommodityType": "F",
+        "ContractNo": "",
+        "ExchangeNo": "LME",
+        "HisPositionQty": 1,
+        "MatchSide": "S",
+        "PositionPrice": 15830.0,
+        "PositionQty": 1,
+        "StrikePrice": "",
+    }
+    missing_contract = {
+        "AccountNo": "P001191A",
+        "CommodityNo": "CA",
+        "CommodityType": "F",
+        "ExchangeNo": "LME",
+        "MatchSide": SIDE_BUY,
+        "PositionQty": 7,
+        "HisPositionQty": 0,
+    }
+    assert "ContractNo1" not in copper
+    assert "ContractNo1" not in nickel
+    assert "ContractNo" not in missing_contract
+    session.on_position_response(3, 0, "N", copper)
+    session.on_position_response(3, 0, "Y", nickel)
+    session.on_position(missing_contract)
 
     positions = [
         item[2]
         for item in published
-        if item[0] == "positions.TAP-ACCOUNT" and item[1] == "position"
+        if item[0] == "positions.P001191A" and item[1] == "position"
     ]
-    assert [(item["symbol"], item["direction"], item["volume"]) for item in positions] == [
-        ("LME:F:CA:3M", "BUY", 2),
-        ("LME:F:CA:3M", "SELL", 1),
-        ("LME:F:NI:3M", "BUY", 4),
+    assert positions == [
+        {
+            "account_id": "P001191A",
+            "symbol": "LME:F:CA:3M",
+            "direction": "SELL",
+            "volume": 4,
+            "yesterday_volume": 2,
+        },
+        {
+            "account_id": "P001191A",
+            "symbol": "LME:F:NI:3M",
+            "direction": "SELL",
+            "volume": 1,
+            "yesterday_volume": 1,
+        },
+        {
+            "account_id": "P001191A",
+            "symbol": "LME:F:CA:3M",
+            "direction": "BUY",
+            "volume": 7,
+            "yesterday_volume": 0,
+        },
     ]
     assert not any(
         item[1] == "error" and item[2]["code"] == "unknown_symbol"
@@ -296,25 +325,66 @@ def test_lme_position_summary_uses_contract_no1_when_contract_no_blank(
         (item["symbol"], item["direction"]): item
         for item in session.query_positions(60)
     }
-    assert cached[("LME:F:CA:3M", "BUY")]["volume"] == 2
-    assert cached[("LME:F:CA:3M", "SELL")]["volume"] == 1
-    assert cached[("LME:F:NI:3M", "BUY")]["volume"] == 4
+    assert cached[("LME:F:CA:3M", "SELL")]["volume"] == 4
+    assert cached[("LME:F:CA:3M", "SELL")]["yesterday_volume"] == 2
+    assert cached[("LME:F:NI:3M", "SELL")]["volume"] == 1
+    assert cached[("LME:F:NI:3M", "SELL")]["yesterday_volume"] == 1
+    assert cached[("LME:F:CA:3M", "BUY")]["volume"] == 7
     assert cached[(SYMBOL, "BUY")]["volume"] == 2
+    assert copper["ContractNo"] == ""
+    assert "ContractNo" not in missing_contract
+
+
+def test_lme_future_keeps_explicit_contract_no(native_session):
+    session, published = native_session
+    assert session.connect(0.5)
+    published.clear()
+
+    session.on_position_response(
+        3,
+        0,
+        "Y",
+        position_summary(
+            "LME",
+            "CA",
+            side=SIDE_SELL,
+            qty=3,
+            ContractNo="2512",
+            ContractNo1="3M",
+        ),
+    )
+
+    positions = [
+        item[2]
+        for item in published
+        if item[0] == "positions.TAP-ACCOUNT" and item[1] == "position"
+    ]
+    assert [(item["symbol"], item["direction"], item["volume"]) for item in positions] == [
+        ("LME:F:CA:2512", "SELL", 3),
+    ]
+    assert not any(item[1] == "error" for item in published)
 
 
 def _dumped(data: dict) -> str:
     return json.dumps(data, default=str, ensure_ascii=False, sort_keys=True)
 
 
-def test_position_with_no_contract_is_dropped_without_a_default(native_session):
+def test_blank_contract_outside_lme_futures_is_dropped(native_session):
     session, published = native_session
     assert session.connect(0.5)
     published.clear()
     before = {
         key: dict(value) for key, value in session._position_cache.items()
     }
-    copper = position_summary("LME", "CA", ContractNo="", ContractNo1="")
-    nickel = position_summary("LME", "NI", qty=3)
+    # ContractNo1 is present and must not be used. 3M is only for LME futures.
+    comex = position_summary(
+        "COMEX",
+        "GC",
+        ContractNo="",
+        ContractNo1="3M",
+    )
+    lme_option = position_summary("LME", "CA", qty=2, ContractNo="")
+    lme_option["CommodityType"] = "O"
     logged: list[tuple[str, str]] = []
     sink_id = logger.add(
         lambda message: logged.append(
@@ -322,8 +392,8 @@ def test_position_with_no_contract_is_dropped_without_a_default(native_session):
         )
     )
     try:
-        session.on_position_response(3, 0, "N", copper)
-        session.on_position(nickel)
+        session.on_position_response(3, 0, "N", comex)
+        session.on_position(lme_option)
     finally:
         logger.remove(sink_id)
 
@@ -331,22 +401,22 @@ def test_position_with_no_contract_is_dropped_without_a_default(native_session):
     errors = [item[2] for item in published if item[1] == "error"]
     assert [item["code"] for item in errors] == ["unknown_symbol", "unknown_symbol"]
     assert [item["message"] for item in errors] == [
+        "cannot resolve TAP symbol from COMEX:GC:",
         "cannot resolve TAP symbol from LME:CA:",
-        "cannot resolve TAP symbol from LME:NI:",
     ]
     assert all("details" not in item for item in errors)
-    copper_json = _dumped(copper)
-    nickel_json = _dumped(nickel)
+    comex_json = _dumped(comex)
+    option_json = _dumped(lme_option)
     assert logged == [
+        ("ERROR", "TAP error unknown_symbol: cannot resolve TAP symbol from COMEX:GC:"),
+        ("ERROR", f"TAP error unknown_symbol: position data={comex_json}"),
         ("ERROR", "TAP error unknown_symbol: cannot resolve TAP symbol from LME:CA:"),
-        ("ERROR", f"TAP error unknown_symbol: position data={copper_json}"),
-        ("ERROR", "TAP error unknown_symbol: cannot resolve TAP symbol from LME:NI:"),
-        ("ERROR", f"TAP error unknown_symbol: position data={nickel_json}"),
+        ("ERROR", f"TAP error unknown_symbol: position data={option_json}"),
     ]
-    assert '"ContractNo": ""' in copper_json
-    assert '"ContractNo1": ""' in copper_json
-    assert '"CommodityNo": "NI"' in nickel_json
-    assert "ContractNo" not in nickel
+    assert '"ContractNo": ""' in comex_json
+    assert '"ContractNo1": "3M"' in comex_json
+    assert '"CommodityType": "O"' in option_json
+    assert comex["ContractNo"] == ""
     assert not any(item[1] == "position" for item in published)
 
 
@@ -359,15 +429,14 @@ def test_position_summary_callback_logs_raw_dict_at_debug(native_session):
         "LME",
         "CA",
         qty=2,
-        ContractNo="",
-        ContractNo1="3M",
+        ContractNo="3M",
     )
     unresolved = position_summary(
-        "LME",
-        "NI",
+        "COMEX",
+        "SI",
         qty=4,
         ContractNo="",
-        ContractNo1="",
+        ContractNo1="3M",
         CallOrPutFlag="",
     )
     logged: list[tuple[str, str]] = []
@@ -402,7 +471,7 @@ def test_position_summary_callback_logs_raw_dict_at_debug(native_session):
     )
     errors = [item[2] for item in published if item[1] == "error"]
     assert [item["message"] for item in errors] == [
-        "cannot resolve TAP symbol from LME:NI:",
+        "cannot resolve TAP symbol from COMEX:SI:",
     ]
     positions = [
         item[2]
@@ -417,7 +486,7 @@ def test_position_summary_callback_logs_raw_dict_at_debug(native_session):
         for item in session.query_positions(60)
     }
     assert cached[("LME:F:CA:3M", "BUY")]["volume"] == 2
-    assert ("LME:F:NI:3M", "BUY") not in cached
+    assert ("COMEX:F:SI:3M", "BUY") not in cached
 
 
 def test_unresolved_order_does_not_log_position_payload(native_session):
