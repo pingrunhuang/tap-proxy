@@ -141,6 +141,19 @@ def _trade_event_id(
     return f"trade:{gateway_name.lower()}:{hashlib.sha256(encoded).hexdigest()}"
 
 
+def _position_contract_field(data: dict[str, Any]) -> str:
+    """Contract column for a position row.
+
+    Monthly contracts (COMEX, SGX) arrive in ContractNo. LME 3M position
+    summaries leave ContractNo blank and carry the contract in ContractNo1,
+    the same field market data already uses. Both empty stays unresolved.
+    """
+    contract_no = data.get("ContractNo")
+    if contract_no is not None and str(contract_no).strip():
+        return "ContractNo"
+    return "ContractNo1"
+
+
 class TapUnavailableError(RuntimeError):
     pass
 
@@ -956,7 +969,7 @@ class NativeTapSession:
             self._update_position(data)
 
     def _update_position(self, data: dict[str, Any]) -> None:
-        symbol = self._canonical_from_data(data, "ContractNo")
+        symbol = self._canonical_from_data(data, _position_contract_field(data))
         direction = self._direction(data.get("MatchSide"))
         if not symbol or not direction:
             return
