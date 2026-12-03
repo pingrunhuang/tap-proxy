@@ -428,6 +428,15 @@ class TapTradeApi(_NativeTdApi):
         last: Any,
         data: dict[str, Any],
     ) -> None:
+        logger.debug(
+            "OnRspQryPositionSummary session={} errorCode={} isLast={} data={}",
+            session,
+            errorCode,
+            last,
+            json.dumps(data, default=str, ensure_ascii=False, sort_keys=True)
+            if data is not None
+            else None,
+        )
         self.session.run_callback(
             "position_query",
             self.session.on_position_response,
@@ -972,6 +981,16 @@ class NativeTapSession:
         symbol = self._canonical_from_data(data, _position_contract_field(data))
         direction = self._direction(data.get("MatchSide"))
         if not symbol or not direction:
+            if not symbol:
+                logger.error(
+                    "TAP error unknown_symbol: position data={}",
+                    json.dumps(
+                        data,
+                        default=str,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    ),
+                )
             return
         position = {
             "account_id": str(data.get("AccountNo", self.account_no)),

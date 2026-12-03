@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -301,6 +302,10 @@ def test_lme_position_summary_uses_contract_no1_when_contract_no_blank(
     assert cached[(SYMBOL, "BUY")]["volume"] == 2
 
 
+def _dumped(data: dict) -> str:
+    return json.dumps(data, default=str, ensure_ascii=False, sort_keys=True)
+
+
 def test_position_with_no_contract_is_dropped_without_a_default(native_session):
     session, published = native_session
     assert session.connect(0.5)
@@ -308,18 +313,17 @@ def test_position_with_no_contract_is_dropped_without_a_default(native_session):
     before = {
         key: dict(value) for key, value in session._position_cache.items()
     }
-    logged: list[str] = []
-    sink_id = logger.add(lambda message: logged.append(message.record["message"]))
+    copper = position_summary("LME", "CA", ContractNo="", ContractNo1="")
+    nickel = position_summary("LME", "NI", qty=3)
+    logged: list[tuple[str, str]] = []
+    sink_id = logger.add(
+        lambda message: logged.append(
+            (message.record["level"].name, message.record["message"])
+        )
+    )
     try:
-        session.on_position_response(
-            3,
-            0,
-            "N",
-            position_summary("LME", "CA", ContractNo="", ContractNo1=""),
-        )
-        session.on_position(
-            position_summary("LME", "NI", qty=3),
-        )
+        session.on_position_response(3, 0, "N", copper)
+        session.on_position(nickel)
     finally:
         logger.remove(sink_id)
 
@@ -330,11 +334,124 @@ def test_position_with_no_contract_is_dropped_without_a_default(native_session):
         "cannot resolve TAP symbol from LME:CA:",
         "cannot resolve TAP symbol from LME:NI:",
     ]
+    assert all("details" not in item for item in errors)
+    copper_json = _dumped(copper)
+    nickel_json = _dumped(nickel)
     assert logged == [
-        "TAP error unknown_symbol: cannot resolve TAP symbol from LME:CA:",
-        "TAP error unknown_symbol: cannot resolve TAP symbol from LME:NI:",
+        ("ERROR", "TAP error unknown_symbol: cannot resolve TAP symbol from LME:CA:"),
+        ("ERROR", f"TAP error unknown_symbol: position data={copper_json}"),
+        ("ERROR", "TAP error unknown_symbol: cannot resolve TAP symbol from LME:NI:"),
+        ("ERROR", f"TAP error unknown_symbol: position data={nickel_json}"),
     ]
+    assert '"ContractNo": ""' in copper_json
+    assert '"ContractNo1": ""' in copper_json
+    assert '"CommodityNo": "NI"' in nickel_json
+    assert "ContractNo" not in nickel
     assert not any(item[1] == "position" for item in published)
+
+
+def test_position_summary_callback_logs_raw_dict_at_debug(native_session):
+    session, published = native_session
+    assert session.connect(0.5)
+    published.clear()
+    api = SimpleNamespace(session=session)
+    resolved = position_summary(
+        "LME",
+        "CA",
+        qty=2,
+        ContractNo="",
+        ContractNo1="3M",
+    )
+    unresolved = position_summary(
+        "LME",
+        "NI",
+        qty=4,
+        ContractNo="",
+        ContractNo1="",
+        CallOrPutFlag="",
+    )
+    logged: list[tuple[str, str]] = []
+    sink_id = logger.add(
+        lambda message: logged.append(
+            (message.record["level"].name, message.record["message"])
+        )
+    )
+    try:
+        TapTradeApi.onRspQryPositionSummary(api, 9, 0, "N", resolved)
+        TapTradeApi.onRspQryPositionSummary(api, 9, 0, "Y", unresolved)
+    finally:
+        logger.remove(sink_id)
+
+    resolved_json = _dumped(resolved)
+    unresolved_json = _dumped(unresolved)
+    assert (
+        "DEBUG",
+        f"OnRspQryPositionSummary session=9 errorCode=0 isLast=N data={resolved_json}",
+    ) in logged
+    assert (
+        "DEBUG",
+        f"OnRspQryPositionSummary session=9 errorCode=0 isLast=Y data={unresolved_json}",
+    ) in logged
+    assert (
+        "ERROR",
+        f"TAP error unknown_symbol: position data={unresolved_json}",
+    ) in logged
+    assert '"CallOrPutFlag": ""' in unresolved_json
+    assert not any(
+        level == "ERROR" and resolved_json in message for level, message in logged
+    )
+    errors = [item[2] for item in published if item[1] == "error"]
+    assert [item["message"] for item in errors] == [
+        "cannot resolve TAP symbol from LME:NI:",
+    ]
+    positions = [
+        item[2]
+        for item in published
+        if item[0] == "positions.TAP-ACCOUNT" and item[1] == "position"
+    ]
+    assert [(item["symbol"], item["volume"]) for item in positions] == [
+        ("LME:F:CA:3M", 2),
+    ]
+    cached = {
+        (item["symbol"], item["direction"]): item
+        for item in session.query_positions(60)
+    }
+    assert cached[("LME:F:CA:3M", "BUY")]["volume"] == 2
+    assert ("LME:F:NI:3M", "BUY") not in cached
+
+
+def test_unresolved_order_does_not_log_position_payload(native_session):
+    session, _published = native_session
+    assert session.connect(0.5)
+    logged: list[str] = []
+    sink_id = logger.add(lambda message: logged.append(message.record["message"]))
+    try:
+        session.on_order(
+            {
+                "ErrorCode": 0,
+                "AccountNo": "TAP-ACCOUNT",
+                "ClientOrderNo": "NATIVE-9",
+                "OrderNo": "ORDER-9",
+                "ServerFlag": "S",
+                "ExchangeNo": "LME",
+                "CommodityType": "F",
+                "CommodityNo": "CA",
+                "ContractNo": "",
+                "OrderSide": SIDE_BUY,
+                "OrderPrice": 9000,
+                "OrderQty": 1,
+                "OrderMatchQty": 0,
+                "OrderState": "0",
+            }
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert any(
+        message == "TAP error unknown_symbol: cannot resolve TAP symbol from LME:CA:"
+        for message in logged
+    )
+    assert not any("position data=" in message for message in logged)
 
 
 def test_monthly_position_contract_no_is_unchanged(native_session):
