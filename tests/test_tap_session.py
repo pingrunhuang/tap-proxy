@@ -3,12 +3,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from loguru import logger
+
 from config import Settings
 from order_store import MemoryOrderStore
 from protocol import TraderSessionStatus
 from tap_session import (
     ORDER_TYPE_LIMIT,
     SIDE_BUY,
+    SIDE_SELL,
     NativeTapSession,
     TapTradeApi,
     TapUnavailableError,
@@ -211,6 +214,169 @@ def test_connect_runs_native_login_and_initial_snapshot_chain(native_session):
     ]
     assert any(topic == "account.TAP-ACCOUNT" for topic, _, _ in published)
     assert any(topic == "positions.TAP-ACCOUNT" for topic, _, _ in published)
+
+
+def position_summary(
+    exchange: str,
+    commodity: str,
+    *,
+    side: str = SIDE_BUY,
+    qty: int = 1,
+    **contracts: str | None,
+) -> dict:
+    row = {
+        "AccountNo": "TAP-ACCOUNT",
+        "ExchangeNo": exchange,
+        "CommodityType": "F",
+        "CommodityNo": commodity,
+        "MatchSide": side,
+        "PositionQty": qty,
+        "HisPositionQty": 0,
+    }
+    for field, value in contracts.items():
+        if value is not None:
+            row[field] = value
+    return row
+
+
+def test_lme_position_summary_uses_contract_no1_when_contract_no_blank(
+    native_session,
+):
+    session, published = native_session
+    assert session.connect(0.5)
+    published.clear()
+
+    rows = [
+        position_summary(
+            "LME",
+            "CA",
+            qty=2,
+            ContractNo="",
+            ContractNo1="3M",
+        ),
+        position_summary(
+            "LME",
+            "CA",
+            side=SIDE_SELL,
+            qty=1,
+            ContractNo="",
+            ContractNo1="3M",
+        ),
+        position_summary(
+            "LME",
+            "NI",
+            qty=4,
+            ContractNo1="3M",
+        ),
+    ]
+    for index, row in enumerate(rows):
+        session.on_position_response(
+            3,
+            0,
+            "Y" if index == len(rows) - 1 else "N",
+            row,
+        )
+
+    positions = [
+        item[2]
+        for item in published
+        if item[0] == "positions.TAP-ACCOUNT" and item[1] == "position"
+    ]
+    assert [(item["symbol"], item["direction"], item["volume"]) for item in positions] == [
+        ("LME:F:CA:3M", "BUY", 2),
+        ("LME:F:CA:3M", "SELL", 1),
+        ("LME:F:NI:3M", "BUY", 4),
+    ]
+    assert not any(
+        item[1] == "error" and item[2]["code"] == "unknown_symbol"
+        for item in published
+    )
+    cached = {
+        (item["symbol"], item["direction"]): item
+        for item in session.query_positions(60)
+    }
+    assert cached[("LME:F:CA:3M", "BUY")]["volume"] == 2
+    assert cached[("LME:F:CA:3M", "SELL")]["volume"] == 1
+    assert cached[("LME:F:NI:3M", "BUY")]["volume"] == 4
+    assert cached[(SYMBOL, "BUY")]["volume"] == 2
+
+
+def test_position_with_no_contract_is_dropped_without_a_default(native_session):
+    session, published = native_session
+    assert session.connect(0.5)
+    published.clear()
+    before = {
+        key: dict(value) for key, value in session._position_cache.items()
+    }
+    logged: list[str] = []
+    sink_id = logger.add(lambda message: logged.append(message.record["message"]))
+    try:
+        session.on_position_response(
+            3,
+            0,
+            "N",
+            position_summary("LME", "CA", ContractNo="", ContractNo1=""),
+        )
+        session.on_position(
+            position_summary("LME", "NI", qty=3),
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert session._position_cache == before
+    errors = [item[2] for item in published if item[1] == "error"]
+    assert [item["code"] for item in errors] == ["unknown_symbol", "unknown_symbol"]
+    assert [item["message"] for item in errors] == [
+        "cannot resolve TAP symbol from LME:CA:",
+        "cannot resolve TAP symbol from LME:NI:",
+    ]
+    assert logged == [
+        "TAP error unknown_symbol: cannot resolve TAP symbol from LME:CA:",
+        "TAP error unknown_symbol: cannot resolve TAP symbol from LME:NI:",
+    ]
+    assert not any(item[1] == "position" for item in published)
+
+
+def test_monthly_position_contract_no_is_unchanged(native_session):
+    session, published = native_session
+    assert session.connect(0.5)
+    published.clear()
+
+    session.on_position_response(
+        3,
+        0,
+        "N",
+        position_summary(
+            "COMEX",
+            "GC",
+            qty=4,
+            ContractNo="2702",
+            ContractNo1="3M",
+        ),
+    )
+    session.on_position_response(
+        3,
+        0,
+        "Y",
+        position_summary(
+            "SGX",
+            "FEF",
+            side=SIDE_SELL,
+            qty=6,
+            ContractNo="2703",
+        ),
+    )
+
+    positions = [
+        item[2]
+        for item in published
+        if item[0] == "positions.TAP-ACCOUNT" and item[1] == "position"
+    ]
+    assert [(item["symbol"], item["direction"], item["volume"]) for item in positions] == [
+        ("COMEX:F:GC:2702", "BUY", 4),
+        ("SGX:F:FEF:2703", "SELL", 6),
+    ]
+    assert not any(item[1] == "error" for item in published)
 
 
 @pytest.mark.parametrize("last_data", [
